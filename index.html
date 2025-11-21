@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>3D Rubik's Cube — Three.js Self-Solving</title>
+<style>
+  html,body { margin:0; height:100%; overflow:hidden; background:#111;}
+  #ui {
+    position: absolute; top:12px; left:12px;
+    background: rgba(255,255,255,0.06); color:#fff;
+    padding:10px; border-radius:8px; font-family: system-ui,Segoe UI,Roboto,Helvetica,Arial;
+    backdrop-filter: blur(6px);
+    width: 260px;
+  }
+  #ui h1 { margin:0 0 8px 0; font-size:14px; }
+  #ui .row { display:flex; gap:6px; margin:6px 0; align-items:center; }
+  #ui button { flex:1; padding:6px 8px; border-radius:6px; border:0; background:#1e90ff; color:#fff; cursor:pointer; }
+  #ui button.secondary { background:#444; }
+  #ui label { font-size:12px; color:#ddd; width:100%; }
+  #footer { position: absolute; right:12px; bottom:12px; color:#ddd; font-family:monospace; font-size:12px; }
+  #moves { margin-top:6px; font-size:12px; color:#ddd; max-height:70px; overflow:auto; background:rgba(0,0,0,0.2); padding:6px; border-radius:6px;}
+  input[type=range] { width:100%; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>3D Rubik's Cube — Auto-solve</h1>
+  <div class="row">
+    <button id="scrambleBtn">Scramble</button>
+    <button id="solveBtn" class="secondary">Solve</button>
+  </div>
+  <div class="row">
+    <button id="stepBtn" class="secondary">Step Solve</button>
+    <button id="resetBtn" class="secondary">Reset</button>
+  </div>
+  <div class="row">
+    <label>Scramble length: <span id="scrLenLabel">25</span></label>
+    <input id="scrLen" type="range" min="6" max="120" value="25" />
+  </div>
+  <div class="row">
+    <label>Move speed (ms): <span id="speedLabel">300</span></label>
+    <input id="speed" type="range" min="80" max="800" value="300" />
+  </div>
+  <div style="font-size:12px;color:#bbb;margin-top:6px">Recorded moves (most recent first):</div>
+  <div id="moves"></div>
+  <div style="font-size:12px;color:#bbb;margin-top:6px">Tip: rotate the scene with mouse drag; scroll to zoom.</div>
+</div>
+<div id="footer">Three.js Rubik's Cube — Reverse-solve method</div>
+
+<!-- Three.js and OrbitControls (CDN) -->
+<script src="https://unpkg.com/three@0.152.2/build/three.min.js"></script>
+<script src="https://unpkg.com/three@0.152.2/examples/js/controls/OrbitControls.js"></script>
+
+<script>
+(() => {
+  // Scene setup
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0a0a0a);
+  const camera = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 0.1, 1000);
+  camera.position.set(4.5, 6, 8);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(innerWidth, innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.minDistance = 4;
+  controls.maxDistance = 20;
+
+  // Light
+  const light = new THREE.DirectionalLight(0xffffff, 1.0);
+  light.position.set(5,10,7);
+  scene.add(light);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+
+  // Cube params
+  const CUBE_SIZE = 3; // 3x3
+  const CUBIE_SIZE = 0.95;
+  const GAP = 0.03;
+  const step = CUBIE_SIZE + GAP;
+  const stickerThickness = 0.01;
+
+  // Colors standard: U=white, D=yellow, F=green, B=blue/ (we'll map red/orange)
+  const COLORS = {
+    U: 0xffffff, // white
+    D: 0xffff00, // yellow
+    F: 0x00a000, // green
+    B: 0x0000a0, // blue
+    R: 0xff0000, // red
+    L: 0xffa500  // orange
+  };
+
+  // store cubies
+  const cubies = []; // Mesh objects
+  const cubieGroup = new THREE.Group();
+  scene.add(cubieGroup);
+
+  // Create cubies (27) with colored sticker planes
+  function makeCubies() {
+    cubieGroup.clear();
+    cubies.length = 0;
+    const geo = new THREE.BoxGeometry(CUBIE_SIZE, CUBIE_SIZE, CUBIE_SIZE);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.1, roughness: 0.6 });
+    for (let x = -1; x <= 1; x++) {
+      for (let y = -1; y <= 1; y++) {
+        for (let z = -1; z <= 1; z++) {
+          const mesh = new THREE.Mesh(geo, mat.clone());
+          mesh.position.set(x * step, y * step, z * step);
+          mesh.userData.coord = {x,y,z}; // logical coordinate
+          mesh.userData.id = `${x}${y}${z}`;
+
+          // add stickers for outer faces only
+          const stickerGeom = new THREE.PlaneGeometry(CUBIE_SIZE - 0.12, CUBIE_SIZE - 0.12);
+          // Helper to place sticker
+          const addSticker = (color, pos, rot) => {
+            const stMat = new THREE.MeshBasicMaterial({ color: color, side: THREE.DoubleSide });
+            const st = new THREE.Mesh(stickerGeom, stMat);
+            st.position.copy(pos);
+            st.rotation.set(rot.x, rot.y, rot.z);
+            st.translateZ(stickerThickness); // push out slightly
+            mesh.add(st);
+            // mark sticker for potential future use
+          };
+
+          if (y === 1) addSticker(COLORS.U, new THREE.Vector3(0, CUBIE_SIZE/2 + 0.001,0), new THREE.Euler(Math.PI/2,0,0)); // up (white)
+          if (y === -1) addSticker(COLORS.D, new THREE.Vector3(0, -CUBIE_SIZE/2 - 0.001,0), new THREE.Euler(-Math.PI/2,0,0)); // down (yellow)
+          if (z === 1) addSticker(COLORS.F, new THREE.Vector3(0,0,CUBIE_SIZE/2 + 0.001), new THREE.Euler(0,0,0)); // front (green)
+          if (z === -1) addSticker(COLORS.B, new THREE.Vector3(0,0,-CUBIE_SIZE/2 - 0.001), new THREE.Euler(0,Math.PI,0)); // back (blue)
+          if (x === 1) addSticker(COLORS.R, new THREE.Vector3(CUBIE_SIZE/2 + 0.001,0,0), new THREE.Euler(0,-Math.PI/2,0)); // right (red)
+          if (x === -1) addSticker(COLORS.L, new THREE.Vector3(-CUBIE_SIZE/2 - 0.001,0,0), new THREE.Euler(0,Math.PI/2,0)); // left (orange)
+
+          cubieGroup.add(mesh);
+          cubies.push(mesh);
+        }
+      }
+    }
+  }
+
+  makeCubies();
+
+  // Move system: define moves and implement rotation of layer
+  const MOVE_NAMES = ['U','D','L','R','F','B'];
+  const ALL_MOVES = ['U','U\'','D','D\'','L','L\'','R','R\'','F','F\'','B','B\''];
+
+  // move queue
+  let queue = [];
+  let isAnimating = false;
+  let moveSpeed = 300; // ms per quarter-turn default
+
+  function getLayer(axis, index) {
+    // index is -1, 0, 1
+    return cubies.filter(c => c.userData.coord[axis] === index);
+  }
+
+  // apply one move by name, returns a Promise that resolves when animation done
+  function animateMove(moveName, duration=moveSpeed) {
+    // moveName like "U" or "R'"
+    const prime = moveName.endsWith("'");
+    const base = prime ? moveName[0] : moveName;
+    // mapping base -> axis and index
+    // U: y=1 (top), D: y=-1 (bottom), L: x=-1, R: x=1, F: z=1, B: z=-1
+    const mapping = {
+      U: {axis:'y', index:1, axisVec: new THREE.Vector3(0,1,0)},
+      D: {axis:'y', index:-1, axisVec: new THREE.Vector3(0,1,0)},
+      L: {axis:'x', index:-1, axisVec: new THREE.Vector3(1,0,0)},
+      R: {axis:'x', index:1, axisVec: new THREE.Vector3(1,0,0)},
+      F: {axis:'z', index:1, axisVec: new THREE.Vector3(0,0,1)},
+      B: {axis:'z', index:-1, axisVec: new THREE.Vector3(0,0,1)}
+    };
+    const info = mapping[base];
+    if (!info) return Promise.resolve();
+
+    const layer = getLayer(info.axis, info.index);
+    if (layer.length === 0) return Promise.resolve();
+
+    // Create a temporary group to rotate the layer
+    const temp = new THREE.Group();
+    scene.add(temp);
+    // Move each cubie into temp group while preserving world transform
+    layer.forEach(c => {
+      // compute world matrix and reparent (preserve world)
+      THREE.SceneUtils? null : null;
+      // preserve position: remove from cubieGroup and add to temp, converting position
+      // To preserve world position, add to scene first then to temp; simple approach:
+      // Convert cubie's world position to temp local
+      c.updateMatrixWorld();
+      scene.attach(c); // ensure direct child of scene so transforms are straightforward
+      temp.add(c);
+    });
+
+    // rotation axis and direction
+    // We define rotation direction so that moves without prime are 90deg (positive) in our coordinate conv.
+    // We'll pick a convention and ensure inverse moves are correct when reversing recorded moves.
+    const angle = (prime ? -1 : 1) * (Math.PI / 2);
+
+    // Animate rotation around temp's local axis passing through center (0,0,0). But layer is offset (e.g., y=1 * step).
+    // Keep temp.position at origin, but cubies have positions at ±step; that rotates correctly.
+    const start = performance.now();
+    return new Promise(resolve => {
+      function stepAnim(now) {
+        const t = Math.min(1, (now - start) / duration);
+        const eased = easeInOutCubic(t);
+        temp.rotation.set(0,0,0);
+        // rotate about axisVec (in world space) — but temp.rotation uses Euler; easier to use quaternion
+        const axis = info.axisVec.clone();
+        const q = new THREE.Quaternion().setFromAxisAngle(axis, eased * angle);
+        temp.setRotationFromQuaternion(q);
+
+        if (t < 1) {
+          requestAnimationFrame(stepAnim);
+        } else {
+          // finalize: apply final rotation to each cubie: update their userData.coord and world transform, then reattach to cubieGroup
+          // For each cubie in layer:
+          layer.forEach(c => {
+            // compute its world matrix and convert to local relative to cubieGroup
+            // first, get world position & quaternion
+            c.updateMatrixWorld(true);
+            const worldPos = new THREE.Vector3();
+            const worldQuat = new THREE.Quaternion();
+            const worldScale = new THREE.Vector3();
+            c.matrixWorld.decompose(worldPos, worldQuat, worldScale);
+
+            // Remove from temp, reattach to cubieGroup
+            // To set proper position we transform worldPos into cubieGroup local:
+            cubieGroup.add(c);
+            c.position.copy(worldPos);
+            // convert to cubieGroup local
+            cubieGroup.worldToLocal(c.position);
+            c.quaternion.copy(worldQuat);
+          });
+
+          // Now update logical coordinates by rotating their integer coords
+          // For each original cubie in layer, rotate their userData.coord around axis by +90 or -90 according to angle
+          layer.forEach(c => {
+            const cd = c.userData.coord;
+            const rotated = rotateCoord(cd, info.axis, angle);
+            c.userData.coord = rotated;
+            // Snap position to grid to avoid floating rounding
+            c.position.set(rotated.x * step, rotated.y * step, rotated.z * step);
+            // Round quaternion to nearest 90 multiples to keep faces aligned (not strictly necessary)
+            // Reset rotation to nearest multiples of 90 degrees for axis-aligned orientation
+            snapRotation(c);
+          });
+
+          // cleanup
+          scene.remove(temp);
+          resolve();
+        }
+      }
+      requestAnimationFrame(stepAnim);
+    });
+  }
+
+  // Easing
+  function easeInOutCubic(t) {
+    return t<0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2,3)/2;
+  }
+
+  // Rotate logical coordinate by angle around axis. coords are integers -1,0,1.
+  function rotateCoord(coord, axis, angle) {
+    // only 90deg multiples expected
+    const sin = Math.round(Math.sin(angle));
+    const cos = Math.round(Math.cos(angle));
+    // rotate (x,z) for y axis; rotate (y,z) for x axis; rotate (x,y) for z axis
+    let x = coord.x, y = coord.y, z = coord.z;
+    if (axis === 'y') {
+      // (x,z) -> (x*cos + z*sin, -x*sin + z*cos) using rotation sign — but since sin and cos are -1/0/1 works
+      const nx = Math.round(x * cos + z * sin);
+      const nz = Math.round(-x * sin + z * cos);
+      return {x: nx, y: y, z: nz};
+    } else if (axis === 'x') {
+      // rotate around x axis: (y,z)
+      const ny = Math.round(y * cos + z * sin);
+      const nz = Math.round(-y * sin + z * cos);
+      return {x: x, y: ny, z: nz};
+    } else { // 'z'
+      const nx = Math.round(x * cos + y * sin);
+      const ny = Math.round(-x * sin + y * cos);
+      return {x: nx, y: ny, z: z};
+    }
+  }
+
+  function snapRotation(mesh) {
+    // snap rotation to nearest 90deg on each axis
+    const e = new THREE.Euler().setFromQuaternion(mesh.quaternion);
+    e.x = Math.round(e.x / (Math.PI/2)) * (Math.PI/2);
+    e.y = Math.round(e.y / (Math.PI/2)) * (Math.PI/2);
+    e.z = Math.round(e.z / (Math.PI/2)) * (Math.PI/2);
+    mesh.rotation.copy(e);
+    mesh.quaternion.setFromEuler(e);
+  }
+
+  // move history (scramble moves recorded sequentially)
+  let recordedMoves = [];
+
+  function inverseMove(m) {
+    return m.endsWith("'") ? m.slice(0,-1) : m + "'";
+  }
+
+  // apply move and optionally record it
+  async function applyMove(moveName, record=true) {
+    if (isAnimating) return;
+    isAnimating = true;
+    await animateMove(moveName, moveSpeed);
+    isAnimating = false;
+    if (record) {
+      recordedMoves.push(moveName);
+      updateMovesUI();
+    }
+  }
+
+  // apply a sequence of moves with awaiting
+  async function applySequence(seq, record=true) {
+    for (const m of seq) {
+      await applyMove(m, record);
+      await new Promise(r => setTimeout(r, 40)); // small gap
+    }
+  }
+
+  // UI wiring
+  const scrambleBtn = document.getElementById('scrambleBtn');
+  const solveBtn = document.getElementById('solveBtn');
+  const stepBtn = document.getElementById('stepBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  const scrLenInput = document.getElementById('scrLen');
+  const scrLenLabel = document.getElementById('scrLenLabel');
+  const movesDiv = document.getElementById('moves');
+  const speedInput = document.getElementById('speed');
+  const speedLabel = document.getElementById('speedLabel');
+
+  scrLenInput.addEventListener('input', () => scrLenLabel.textContent = scrLenInput.value);
+  speedInput.addEventListener('input', () => {
+    speedLabel.textContent = speedInput.value;
+    moveSpeed = parseInt(speedInput.value, 10);
+  });
+
+  scrambleBtn.addEventListener('click', async () => {
+    const len = parseInt(scrLenInput.value, 10);
+    // generate random scramble avoiding immediate inverse duplicates
+    const seq = randomScramble(len);
+    recordedMoves = [];
+    updateMovesUI();
+    // apply scramble (record each move while applying)
+    for (const m of seq) {
+      await applyMove(m, true);
+      await new Promise(r => setTimeout(r, 40));
+    }
+  });
+
+  solveBtn.addEventListener('click', async () => {
+    if (recordedMoves.length === 0) return;
+    // Reverse the recorded moves with inverse
+    const toSolve = recordedMoves.slice().reverse().map(inverseMove);
+    // Clear recorded moves as they'll be undone (so move history becomes empty)
+    recordedMoves = [];
+    updateMovesUI();
+    await applySequence(toSolve, false);
+  });
+
+  stepBtn.addEventListener('click', async () => {
+    // perform one inverse move from the recordedMoves (LIFO)
+    if (recordedMoves.length === 0) return;
+    const last = recordedMoves.pop();
+    updateMovesUI();
+    await applyMove(inverseMove(last), false);
+  });
+
+  resetBtn.addEventListener('click', () => {
+    // reset scene to solved state
+    recordedMoves = [];
+    updateMovesUI();
+    // Rebuild cubies
+    makeCubies();
+  });
+
+  function updateMovesUI() {
+    // show most recent first
+    movesDiv.innerHTML = recordedMoves.slice().reverse().join(' ');
+  }
+
+  // Random scramble generator
+  function randomScramble(length=25) {
+    const moves = [];
+    const axes = {'U': 'y','D':'y','L':'x','R':'x','F':'z','B':'z'};
+    let lastAxis = null;
+    for (let i=0;i<length;i++) {
+      // pick move avoiding same axis as previous to produce better scramble
+      let base;
+      let tries=0;
+      do {
+        base = MOVE_NAMES[Math.floor(Math.random()*MOVE_NAMES.length)];
+        tries++;
+      } while (axes[base] === lastAxis && tries < 20);
+      lastAxis = axes[base];
+      const suffix = Math.random() < 0.25 ? "'" : (Math.random() < 0.15 ? '2' : '');
+      // We'll interpret '2' as two quarter turns (apply twice)
+      if (suffix === '2') {
+        moves.push(base);
+        moves.push(base);
+      } else {
+        moves.push(base + suffix);
+      }
+    }
+    return moves;
+  }
+
+  // Render loop
+  function animate() {
+    requestAnimationFrame(animate);
+    controls.update();
+    renderer.render(scene, camera);
+  }
+  animate();
+
+  // Resize
+  window.addEventListener('resize', () => {
+    camera.aspect = innerWidth/innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  // Basic keyboard shortcuts for testing
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 's') scrambleBtn.click();
+    if (e.key === 'o') solveBtn.click();
+  });
+
+  // ---- Helper rotation math note ----
+  // Our rotateCoord uses angle values in radians. We pass ±π/2 for quarter turns.
+  // It's important that animateMove uses the same sign convention; inverseMove flips the prime.
+  // This simple method preserves sticker layout because the cubies carry their sticker geometry.
+
+  // small utility for 2-turn moves 'X2' could be implemented but we used doubling in scramble.
+
+  // Testing: add a small initial tilt
+  cubieGroup.rotation.x = -0.15;
+  cubieGroup.rotation.y = 0.25;
+
+  // Optional: auto-scramble on load (comment out if undesired)
+  // (async () => { await new Promise(r=>setTimeout(r,500)); scrambleBtn.click(); })();
+
+  // Provide ability to click faces and rotate them manually (optional)
+  // We'll implement picking: click and drag on a face to rotate the corresponding layer.
+  let raycaster = new THREE.Raycaster();
+  let mouse = new THREE.Vector2();
+  let dragStart = null;
+  let dragInfo = null;
+  renderer.domElement.addEventListener('pointerdown', (ev) => {
+    if (isAnimating) return;
+    mouse.x = (ev.clientX / innerWidth) * 2 - 1;
+    mouse.y = - (ev.clientY / innerHeight) * 2 + 1;
+    raycaster.setFromCamera(mouse, camera);
+    const intersects = raycaster.intersectObjects(cubies, true);
+    if (intersects.length > 0) {
+      dragStart = {point: intersects[0].point.clone(), faceNormal: intersects[0].face.normal.clone(), object: intersects[0].object};
+    } else {
+      dragStart = null;
+    }
+  });
+
+  renderer.domElement.addEventListener('pointerup', async (ev) => {
+    if (!dragStart || isAnimating) { dragStart = null; dragInfo = null; return; }
+    mouse.x = (ev.clientX / innerWidth) * 2 - 1;
+    mouse.y = - (ev.clientY / innerHeight) * 2 + 1;
+    raycaster.setFromCamera(mouse, camera);
+    const intersects = raycaster.intersectObjects(cubies, true);
+    if (intersects.length === 0) { dragStart = null; return; }
+    const dragEnd = intersects[0];
+    // If drag distance small -> ignore
+    const dist = dragStart.point.distanceTo(dragEnd.point);
+    if (dist < 0.12) { dragStart = null; return; }
+
+    // Determine which global axis is dominant for the drag vector
+    const dragVec = new THREE.Vector3().subVectors(dragEnd.point, dragStart.point).normalize();
+    const abs = {x: Math.abs(dragVec.x), y: Math.abs(dragVec.y), z: Math.abs(dragVec.z)};
+    // We decide a move based on face normal and drag axis heuristics
+    // We'll compute face normal in world coordinates
+    const faceNormalWorld = dragStart.faceNormal.clone().transformDirection(dragStart.object.matrixWorld);
+    const faceMajor = dominantAxis(faceNormalWorld);
+    const dragMajor = dominantAxis(dragVec);
+    // Map to move:
+    // If faceMajor is Y (up/down) -> rotate layer y corresponding to that cubie based on dragMajor and drag direction
+    const cubeCoord = dragStart.object.userData.coord;
+    let chosenMove = null;
+    // Helper for choosing clockwise vs counter depending on drag direction; we keep consistent with animateMove inverse mapping
+    function dirToPrime(dir) {
+      // dir positive -> no prime, negative -> prime; arbitrary but consistent
+      return dir < 0 ? "'" : "";
+    }
+    if (faceMajor === 'y') {
+      // top/bottom face touched; rotate around y
+      const dir = dragVec.x; // left-right drag rotates U/D
+      if (cubeCoord.y === 1) {
+        chosenMove = 'U' + dirToPrime(dir);
+      } else if (cubeCoord.y === -1) {
+        chosenMove = 'D' + dirToPrime(-dir); // invert for bottom
+      }
+    } else if (faceMajor === 'z') {
+      // front/back -> rotate around z
+      const dir = dragVec.x;
+      if (cubeCoord.z === 1) chosenMove = 'F' + dirToPrime(-dir);
+      else if (cubeCoord.z === -1) chosenMove = 'B' + dirToPrime(dir);
+    } else if (faceMajor === 'x') {
+      // left/right -> rotate around x
+      const dir = dragVec.y;
+      if (cubeCoord.x === 1) chosenMove = 'R' + dirToPrime(dir);
+      else if (cubeCoord.x === -1) chosenMove = 'L' + dirToPrime(-dir);
+    }
+
+    if (chosenMove) {
+      // apply and record
+      await applyMove(chosenMove, true);
+    }
+
+    dragStart = null;
+  });
+
+  function dominantAxis(v) {
+    const ax = {x: Math.abs(v.x), y: Math.abs(v.y), z: Math.abs(v.z)};
+    if (ax.x >= ax.y && ax.x >= ax.z) return 'x';
+    if (ax.y >= ax.x && ax.y >= ax.z) return 'y';
+    return 'z';
+  }
+
+  // Utility: rotate a THREE.Vector3 (integer coords) by multiples of 90 deg around axis
+  // Note: rotateCoord already handles this; kept for reference.
+
+})();
+</script>
+</body>
+</html>
